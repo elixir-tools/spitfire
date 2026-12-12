@@ -947,13 +947,17 @@ handle_dot([$., H | T] = Original, Line, Column, DotInfo, BaseScope, Tokens) whe
           InterScope
       end,
 
-      {ok, [UnescapedPart]} = unescape_tokens([Part], Line, Column, NewScope),
+      case unescape_tokens([Part], Line, Column, NewScope) of
+        {ok, [UnescapedPart]} ->
+          case unsafe_to_atom(UnescapedPart, Line, Column, NewScope) of
+            {ok, Atom} ->
+              Token = check_call_identifier(Line, Column, H, Atom, Rest),
+              TokensSoFar = add_token_with_eol({'.', DotInfo}, Tokens),
+              tokenize(Rest, NewLine, NewColumn, NewScope, [Token | TokensSoFar]);
 
-      case unsafe_to_atom(UnescapedPart, Line, Column, NewScope) of
-        {ok, Atom} ->
-          Token = check_call_identifier(Line, Column, H, Atom, Rest),
-          TokensSoFar = add_token_with_eol({'.', DotInfo}, Tokens),
-          tokenize(Rest, NewLine, NewColumn, NewScope, [Token | TokensSoFar]);
+            {error, Reason} ->
+              error(Reason, Original, NewScope, Tokens)
+          end;
 
         {error, Reason} ->
           error(Reason, Original, NewScope, Tokens)
@@ -1027,14 +1031,14 @@ unsafe_to_atom(Part, Line, Column, #spitfire_tokenizer{static_atoms_encoder=Stat
     {error, Reason} when is_binary(Reason) ->
       {error, {?LOC(Line, Column), elixir_utils:characters_to_list(Reason) ++ ": ", elixir_utils:characters_to_list(Part)}}
   end;
-unsafe_to_atom(Binary, Line, Column, #spitfire_tokenizer{existing_atoms_only=true}) when is_binary(Binary) ->
-  try
-    {ok, binary_to_existing_atom(Binary, utf8)}
-  catch
-    error:badarg -> {error, {?LOC(Line, Column), "unsafe atom does not exist: ", elixir_utils:characters_to_list(Binary)}}
+unsafe_to_atom(Binary, Line, Column, Scope) when is_binary(Binary) ->
+  case unicode:characters_to_list(Binary) of
+    List when is_list(List) ->
+      unsafe_binary_to_atom(Binary, List, Line, Column, Scope);
+    {_, _, Invalid} ->
+      Message = io_lib:format("invalid encoding starting at ~w", [Invalid]),
+      {error, {?LOC(Line, Column), "invalid encoding in atom: ", lists:flatten(Message)}}
   end;
-unsafe_to_atom(Binary, _Line, _Column, #spitfire_tokenizer{}) when is_binary(Binary) ->
-  {ok, binary_to_atom(Binary, utf8)};
 unsafe_to_atom(List, Line, Column, #spitfire_tokenizer{existing_atoms_only=true}) when is_list(List) ->
   try
     {ok, list_to_existing_atom(List)}
@@ -1043,6 +1047,15 @@ unsafe_to_atom(List, Line, Column, #spitfire_tokenizer{existing_atoms_only=true}
   end;
 unsafe_to_atom(List, _Line, _Column, #spitfire_tokenizer{}) when is_list(List) ->
   {ok, list_to_atom(List)}.
+
+unsafe_binary_to_atom(Binary, List, Line, Column, #spitfire_tokenizer{existing_atoms_only=true}) ->
+  try
+    {ok, binary_to_existing_atom(Binary, utf8)}
+  catch
+    error:badarg -> {error, {?LOC(Line, Column), "unsafe atom does not exist: ", List}}
+  end;
+unsafe_binary_to_atom(Binary, _List, _Line, _Column, #spitfire_tokenizer{}) ->
+  {ok, binary_to_atom(Binary, utf8)}.
 
 collect_modifiers([H | T], Buffer) when ?is_downcase(H) or ?is_upcase(H) or ?is_digit(H) ->
   collect_modifiers(T, [H | Buffer]);
