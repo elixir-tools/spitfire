@@ -1141,14 +1141,20 @@ defmodule Spitfire do
     trace "parse_capture_int", trace_meta(parser) do
       token = current_token(parser)
       meta = current_meta(parser)
-      parser = next_token(parser)
-      {encoder, parser} = Map.pop(parser, :literal_encoder)
-      {rhs, parser} = parse_int(parser)
-      parser = Map.put(parser, :literal_encoder, encoder)
 
-      ast = {token, meta, [rhs]}
+      if peek_token_type(parser) == :int do
+        parser = next_token(parser)
+        {encoder, parser} = Map.pop(parser, :literal_encoder)
+        {rhs, parser} = parse_int(parser)
+        parser = Map.put(parser, :literal_encoder, encoder)
 
-      {ast, parser}
+        {{token, meta, [rhs]}, parser}
+      else
+        # The tokenizer stops at an invalid number, like `1n`, so there's no int after the `&`
+        {rhs, parser} = missing_operand(parser, meta)
+
+        {{token, meta, [rhs]}, parser}
+      end
     end
   end
 
@@ -1377,6 +1383,9 @@ defmodule Spitfire do
           parser = Map.put(parser, :nesting, old_nesting)
 
           {ast, eat_eoe(parser)}
+
+        _ ->
+          {lhs, put_error(parser, {current_meta(parser), "syntax error"})}
       end
     end
   end
@@ -2130,8 +2139,11 @@ defmodule Spitfire do
           {type, build_block_nr(expr)}
         end
 
+      target = do_block_target(lhs)
+
+      # Only calls can have a do block, so not aliases or literals
       {ast, parser} =
-        if match?({:__aliases__, _meta, _segments}, do_block_target(lhs)) do
+        if match?({:__aliases__, _meta, _segments}, target) or not match?({_, _, _}, target) do
           {lhs, put_error(parser, {do_meta, "syntax error"})}
         else
           ast =
@@ -3143,7 +3155,9 @@ defmodule Spitfire do
 
       case prefix do
         {left, parser} ->
-          while peek_token(parser) in [:., :dot_call_op, :"[", :"("] &&
+          # Only calls can have parens, so not literals like in `%0()`
+          while (peek_token(parser) in [:., :dot_call_op, :"["] or
+                   (peek_token(parser) == :"(" and match?({_, _, _}, left))) &&
                   calc_prec(parser, associativity, precedence) <- {left, parser} do
             case peek_token(parser) do
               token when token in [:., :dot_call_op] ->
@@ -4055,7 +4069,10 @@ defmodule Spitfire do
             parse_boolean(parser)
 
           _ ->
-            parse_lone_identifier(parser)
+            case parser.current_token do
+              {_type, _meta, _token} -> parse_lone_identifier(parser)
+              _ -> missing_operand(parser, meta)
+            end
         end
 
       {{token, meta, [rhs]}, parser}
@@ -4364,6 +4381,10 @@ defmodule Spitfire do
   end
 
   defp peek_token_eat_eoe(%{peek_token: :eof}) do
+    :eof
+  end
+
+  defp peek_token_eat_eoe(%{peek_token: nil}) do
     :eof
   end
 
@@ -4698,6 +4719,10 @@ defmodule Spitfire do
 
   defp additional_meta(_, %{current_token: {type, _}}) when type in [:do, nil] do
     []
+  end
+
+  defp missing_operand(parser, meta) do
+    {{:__block__, [{:error, true} | meta], []}, put_error(parser, {meta, "syntax error"})}
   end
 
   defp put_error(parser, error) do
