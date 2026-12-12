@@ -4003,6 +4003,47 @@ defmodule SpitfireTest do
                ]}, [{[line: 1, column: 8], "unknown token: )"}]} = Spitfire.parse("%{a: 1})")
     end
 
+    test "invalid number after a capture or module attribute operator" do
+      assert Spitfire.parse("&1n") ==
+               {:error, {:&, [line: 1, column: 1], [{:__block__, [error: true, line: 1, column: 1], []}]},
+                [{[line: 1, column: 1], "syntax error"}]}
+
+      for code <- ["%@1n", "%@%"] do
+        assert {:error, {:%, _, [{:@, _, [{:__block__, [error: true, line: 1, column: 2], []}]}, _]}, _} =
+                 Spitfire.parse(code)
+      end
+    end
+
+    test "do block after a literal" do
+      for {code, literal} <- [{"9 do", 9}, {":a do", :a}, {~s("a" do), "a"}, {"[1] do", [1]}] do
+        assert {:error, ^literal, errors} = Spitfire.parse(code)
+        assert Enum.any?(errors, &match?({_, "syntax error"}, &1))
+      end
+
+      assert Spitfire.parse("9 do 1 end") == {:error, 9, [{[line: 1, column: 3], "syntax error"}]}
+
+      assert Spitfire.parse("x = 9 do 1 end") ==
+               {:error, {:=, [line: 1, column: 3], [{:x, [line: 1, column: 1], nil}, 9]},
+                [{[line: 1, column: 7], "syntax error"}]}
+    end
+
+    test "parentheses after a literal struct name" do
+      for {code, literal} <- [{"%0(", 0}, {"%:a(", :a}, {~s[%"a"(], "a"}, {"%nil(", nil}] do
+        assert {:error, {:%, _, [^literal, {:%{}, _, []}]}, _} = Spitfire.parse(code)
+      end
+
+      assert {:error, {:__block__, _, [{:%, _, [0, _]} | _]}, _} = Spitfire.parse("%0()")
+    end
+
+    test "unclosed delimiters after stab operators" do
+      assert {:error, _, [_ | _]} = Spitfire.parse("->{>&->([")
+    end
+
+    test "nested unclosed delimiters" do
+      assert {:error, {:{}, _, [[1]]}, [_ | _]} = Spitfire.parse("{[1,")
+      assert {:error, _, [_ | _]} = Spitfire.parse("[<<")
+    end
+
     test "stab expressions with capture between followed by fn" do
       # This case is very contrived and was found by fuzzing tokens, trying to
       # reproduce a real world crash for which we didn't have a repro case.
