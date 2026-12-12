@@ -3714,6 +3714,21 @@ defmodule SpitfireTest do
       assert {:ok, {:foo, _, [[{:a, 1}, {:__cursor__, _, []}]]}} = Spitfire.parse(code)
     end
 
+    test "invalid escapes in quoted calls" do
+      # The tokenizer stops at the invalid escape, so only the code before it is parsed
+      assert Spitfire.parse(~S(a."\x")) == Spitfire.parse("a")
+      assert {:error, {:foo, _, [1, {:a, _, nil}]}, _} = Spitfire.parse(~S|foo(1, a."\x")|)
+    end
+
+    test "invalid encoding in quoted atoms, keys and calls" do
+      for opts <- [[], [existing_atoms_only: true]] do
+        assert Spitfire.parse(~S(:"\x81"), opts) == Spitfire.parse(~S(:"\x"), opts)
+        assert Spitfire.parse(~S(["\x81": 1]), opts) == Spitfire.parse(~S(["\x": 1]), opts)
+        assert Spitfire.parse(~S(a."\x81"), opts) == Spitfire.parse("a", opts)
+        assert Spitfire.parse(~S(:"\xC3\xA9"), opts) == {:ok, :é}
+      end
+    end
+
     test "weird characters" do
       code = """
       [«]
