@@ -272,8 +272,9 @@ defmodule Spitfire.Env do
   # invoke it from all relevant places (such as case, cond, try, etc).
 
   defp expand({match, meta, [left, right]}, state, env) when match in [:=, :<-] do
-    {left, state, env} = expand_pattern(left, state, env)
+    # the right side can't see the variables that the left side binds
     {right, state, env} = expand(right, state, env)
+    {left, state, env} = expand_pattern(left, state, env)
     {{match, meta, [left, right]}, state, env}
   end
 
@@ -447,10 +448,13 @@ defmodule Spitfire.Env do
 
     blocks = List.first(blocks, [])
 
+    # the variables of the module are only visible in a function through unquote
+    fenv = if unquote?(args), do: env, else: %{env | versioned_vars: %{}}
+
     # collect the environment from the parameters
     # parameters are always patterns
     {_, state, penv} =
-      for p <- List.wrap(params), reduce: {nil, state, env} do
+      for p <- List.wrap(params), reduce: {nil, state, fenv} do
         {_, state, penv} ->
           expand_pattern(p, state, penv)
       end
@@ -505,7 +509,7 @@ defmodule Spitfire.Env do
       throw(other)
 
     :error, _error ->
-      {{{:., meta, [module, fun]}, meta, args}, state, env}
+      expand_remote(meta, module, fun, args, state, env)
   else
     ast ->
       expand(ast, state, env)
@@ -552,10 +556,11 @@ defmodule Spitfire.Env do
         _ -> true
       end)
 
+    # generators and matches bind their left side, filters bind nothing
     {_, state, penv} =
       for p <- params, reduce: {nil, state, env} do
         {_, state, penv} ->
-          expand_pattern(p, state, penv)
+          expand(p, state, penv)
       end
 
     {blocks, state} =
@@ -575,10 +580,32 @@ defmodule Spitfire.Env do
     {blocks, state, env}
   end
 
+  # the variables of each block of a try stay in that block
+  defp expand_local(meta, :try, [blocks], state, env) when is_list(blocks) do
+    {blocks, state} =
+      for {type, block} <- blocks, reduce: {[], state} do
+        {acc, state} ->
+          {res, state, _env} = expand(block, state, env)
+          {[{type, res} | acc], state}
+      end
+
+    {{:try, meta, [Enum.reverse(blocks)]}, state, env}
+  end
+
   defp expand_local(meta, fun, args, state, env) do
     # A compiler may want to emit a :local_function trace in here.
     {args, state, env} = expand_list(args, state, env)
     {{fun, meta, args}, state, env}
+  end
+
+  defp unquote?(ast) do
+    {_ast, unquote?} =
+      Macro.prewalk(ast, false, fn
+        {form, _, _} = node, _unquote? when form in [:unquote, :unquote_splicing] -> {node, true}
+        node, unquote? -> {node, unquote?}
+      end)
+
+    unquote?
   end
 
   defp expand_pattern(pattern, state, %{context: context} = env) do

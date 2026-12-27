@@ -18,6 +18,11 @@ defmodule Spitfire.EnvTest.Macros do
   end
 end
 
+defmodule Spitfire.EnvTest.Raising do
+  @moduledoc false
+  defmacro raising(_block), do: raise("not supported")
+end
+
 defmodule Spitfire.EnvTest.Imported do
   @moduledoc false
   def imported_function, do: :ok
@@ -85,6 +90,77 @@ defmodule Spitfire.EnvTest do
 
     # module attributes
     assert "yolo" in cursor_env.attrs
+  end
+
+  test "a function body does not see the variables of its module" do
+    assert variables("""
+           defmodule Foo do
+             top = 1
+
+             def run(arg) do
+               inner = arg
+           """) == [:arg, :inner]
+  end
+
+  test "a function body with unquote sees the variables of its module" do
+    assert variables("""
+           defmodule Foo do
+             top = 1
+
+             def unquote(top)(arg) do
+           """) == [:arg, :top]
+  end
+
+  test "the right side of a match does not see the variables of its left side" do
+    assert variables("""
+           def run(arg) do
+             {:ok, result} = fetch(
+           """) == [:arg]
+  end
+
+  test "a with clause does not see the variables that it binds" do
+    assert variables("""
+           def run(arg) do
+             with {:ok, first} <- fetch(arg),
+                  {:ok, second} <- fetch(
+           """) == [:arg, :first]
+  end
+
+  test "a comprehension binds only the left side of its generators" do
+    assert variables("""
+           def run(arg) do
+             for item <- arg, doubled = item * 2 do
+           """) == [:arg, :doubled, :item]
+  end
+
+  test "the block of a macro that raises sees the variables around it" do
+    assert variables("""
+           import Spitfire.EnvTest.Raising
+
+           def run(arg) do
+             raising do
+               inner = arg
+           """) == [:arg, :inner]
+  end
+
+  test "the variables of a try block stay in that block" do
+    assert variables("""
+           def run(arg) do
+             try do
+               attempt = arg
+             rescue
+               error ->
+           """) == [:arg, :error]
+
+    assert variables("""
+           def run(arg) do
+             try do
+               attempt = arg
+             after
+               cleanup = 1
+             end
+
+           """) == [:arg]
   end
 
   test "expand/2 preserves the environment at an untagged cursor" do
@@ -208,6 +284,12 @@ defmodule Spitfire.EnvTest do
   end
 
   defp cursor(id), do: {:__cursor__, [cursor_id: id], []}
+
+  defp variables(code) do
+    {:ok, code} = Spitfire.container_cursor_to_quoted(code)
+    {_ast, _state, _env, cursor_env} = Env.expand(code, "foo.ex")
+    Enum.sort(cursor_env.variables)
+  end
 
   defp tagged_code(source) do
     source
