@@ -163,6 +163,91 @@ defmodule Spitfire.EnvTest do
            """) == [:arg]
   end
 
+  test "a block that a macro escapes sees the variables of its function" do
+    assert variables("""
+           defmodule FooTest do
+             use ExUnit.Case
+
+             setup %{conn: conn} do
+               user = conn
+           """) == [:conn, :user]
+  end
+
+  test "quoted code sees only its own variables" do
+    assert variables("""
+           defmodule Foo do
+             defmacro __using__(opts) do
+               quote do
+                 def run(arg) do
+           """) == [:arg]
+
+    assert variables("""
+           defmodule Foo do
+             defmacro __using__(opts) do
+               quote do
+                 inner = unquote(
+           """) == [:opts]
+  end
+
+  test "an underscore is not a variable" do
+    assert variables("""
+           def run(_, arg) do
+           """) == [:arg]
+  end
+
+  test "has the function around the cursor" do
+    assert %{function: {:run, 1}} =
+             cursor_env("""
+             defmodule Foo do
+               def run(arg) do
+             """)
+
+    assert %{function: {:__unknown__, 1}} =
+             cursor_env("""
+             defmodule FooTest do
+               use ExUnit.Case
+
+               test "foo" do
+             """)
+
+    assert %{function: nil} =
+             cursor_env("""
+             defmodule Foo do
+               def run(arg) do
+                 arg
+               end
+
+             """)
+  end
+
+  test "has no function in the body of a module defined in a function" do
+    assert %{function: nil, variables: [:user]} =
+             cursor_env("""
+             defmodule Foo do
+               def run(user) do
+                 defmodule Bar do
+             """)
+
+    assert %{function: nil} =
+             cursor_env("""
+             defmodule Foo do
+               def run(name) do
+                 defmodule name do
+             """)
+  end
+
+  test "has each arity of the functions before the cursor" do
+    assert %{functions: functions} =
+             cursor_env("""
+             defmodule Foo do
+               def run(arg), do: arg
+               def run(arg, other, opts \\\\ []), do: {arg, other, opts}
+
+             """)
+
+    assert Enum.sort(functions[Foo]) == [run: 1, run: 2, run: 3]
+  end
+
   test "expand/2 preserves the environment at an untagged cursor" do
     code =
       quote do
@@ -285,10 +370,12 @@ defmodule Spitfire.EnvTest do
 
   defp cursor(id), do: {:__cursor__, [cursor_id: id], []}
 
-  defp variables(code) do
+  defp variables(code), do: Enum.sort(cursor_env(code).variables)
+
+  defp cursor_env(code) do
     {:ok, code} = Spitfire.container_cursor_to_quoted(code)
     {_ast, _state, _env, cursor_env} = Env.expand(code, "foo.ex")
-    Enum.sort(cursor_env.variables)
+    cursor_env
   end
 
   defp tagged_code(source) do

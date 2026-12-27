@@ -394,6 +394,10 @@ defmodule Spitfire.Env do
   # For the language server, we only want to capture definitions,
   # we don't care when they are used.
 
+  defp expand({:_, _meta, ctx} = ast, state, env) when is_atom(ctx) do
+    {ast, state, env}
+  end
+
   defp expand({var, meta, ctx} = ast, state, %{context: :match} = env) when is_atom(var) and is_atom(ctx) do
     ctx = Keyword.get(meta, :context, ctx)
     vv = Map.update(env.versioned_vars, var, ctx, fn _ -> ctx end)
@@ -422,7 +426,7 @@ defmodule Spitfire.Env do
       env = %{env | context_modules: [full | env.context_modules]}
 
       # The env inside the block is discarded.
-      {result, state, _env} = expand(block, state, %{env | module: full})
+      {result, state, _env} = expand(block, state, %{env | module: full, function: nil})
       {result, state, env}
     else
       # If we don't know the module name, do we still want to expand it here?
@@ -430,7 +434,7 @@ defmodule Spitfire.Env do
       # But note that __MODULE__ will return nil.
       #
       # The env inside the block is discarded.
-      {result, state, _env} = expand(block, state, env)
+      {result, state, _env} = expand(block, state, %{env | function: nil})
       {result, state, env}
     end
   end
@@ -450,6 +454,8 @@ defmodule Spitfire.Env do
 
     # the variables of the module are only visible in a function through unquote
     fenv = if unquote?(args), do: env, else: %{env | versioned_vars: %{}}
+    arity = length(List.wrap(params))
+    fenv = %{fenv | function: {if(is_atom(name), do: name, else: :__unknown__), arity}}
 
     # collect the environment from the parameters
     # parameters are always patterns
@@ -474,8 +480,6 @@ defmodule Spitfire.Env do
           {[{type, res} | acc], state}
       end
 
-    arity = length(List.wrap(params))
-
     # determine which key to save this function in state
     state_key =
       case type do
@@ -485,7 +489,9 @@ defmodule Spitfire.Env do
 
     funcs =
       if is_atom(name) do
-        Map.update(state[state_key], env.module, [{name, arity}], &Keyword.put_new(&1, name, arity))
+        defaults = Enum.count(List.wrap(params), &match?({:\\, _, _}, &1))
+        defined = for arity <- arity..(arity - defaults)//-1, do: {name, arity}
+        Map.update(state[state_key], env.module, defined, &Enum.uniq(defined ++ &1))
       else
         state[state_key]
       end
@@ -512,8 +518,41 @@ defmodule Spitfire.Env do
       expand_remote(meta, module, fun, args, state, env)
   else
     ast ->
-      expand(ast, state, env)
+      ast |> inline_bound_quotes() |> expand(state, env)
   end
+
+  # Macros such as `ExUnit.Callbacks.setup/2` escape their block, bind it with
+  # `bind_quoted` and define a function with it:
+  #
+  #     block = {:__block__, [], [...]}
+  #     defp unquote(name)(unquote(context)), unquote(block)
+  #
+  # We put the code of the block back where it is unquoted.
+  defp inline_bound_quotes({:__block__, meta, [_, _ | _] = exprs}) do
+    {bindings, body} =
+      Enum.split_while(exprs, &match?({:=, _, [{name, _, ctx}, _]} when is_atom(name) and is_atom(ctx), &1))
+
+    values = Map.new(bindings, fn {:=, _, [{name, _, ctx}, value]} -> {{name, ctx}, unescape(value)} end)
+
+    body =
+      Macro.prewalk(body, fn
+        {:unquote, _, [{name, _, ctx}]} = node when is_atom(name) and is_atom(ctx) ->
+          Map.get(values, {name, ctx}, node)
+
+        node ->
+          node
+      end)
+
+    {:__block__, meta, bindings ++ body}
+  end
+
+  defp inline_bound_quotes(ast), do: ast
+
+  # the reverse of Macro.escape/2
+  defp unescape({:{}, _, elements}) when is_list(elements), do: elements |> unescape() |> List.to_tuple()
+  defp unescape({left, right}), do: {unescape(left), unescape(right)}
+  defp unescape([head | tail]), do: [unescape(head) | unescape(tail)]
+  defp unescape(ast), do: ast
 
   ## defmodule helpers
   # defmodule automatically defines aliases, we need to mirror this feature here.
@@ -634,7 +673,29 @@ defmodule Spitfire.Env do
     expand_list(t, state, env, [h | acc])
   end
 
+  # The variables of quoted code are not those of the function around it, and
+  # what it defines belongs to the module that runs it.
   defp expand_quote(ast, state, env) do
+    if quoted_cursor?(ast) do
+      {_ast, %{cursor_envs: cursor_envs}, _env} = expand(ast, state, %{env | versioned_vars: %{}})
+      {ast, %{state | cursor_envs: cursor_envs}, env}
+    else
+      expand_unquotes(ast, state, env)
+    end
+  end
+
+  defp quoted_cursor?(ast) do
+    {_ast, cursor?} =
+      Macro.prewalk(ast, false, fn
+        {:__cursor__, _, _} = node, _cursor? -> {node, true}
+        {unquote, _, [_]}, cursor? when unquote in [:unquote, :unquote_splicing] -> {:ok, cursor?}
+        node, cursor? -> {node, cursor?}
+      end)
+
+    cursor?
+  end
+
+  defp expand_unquotes(ast, state, env) do
     {_, {state, env}} =
       Macro.prewalk(ast, {state, env}, fn
         # We need to traverse inside unquotes
