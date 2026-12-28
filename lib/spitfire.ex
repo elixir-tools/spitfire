@@ -3597,6 +3597,14 @@ defmodule Spitfire do
 
         true ->
           old_comma_list_parsers = Process.get(:comma_list_parsers)
+
+          parser =
+            if current_token_type(parser) in [:kw_identifier, :kw_identifier_safe, :kw_identifier_unsafe] do
+              put_error(parser, {meta, "unexpected keyword list inside tuple"})
+            else
+              parser
+            end
+
           {pairs, parser} = parse_comma_list(parser)
 
           {pairs, parser} =

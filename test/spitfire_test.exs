@@ -3709,6 +3709,35 @@ defmodule SpitfireTest do
              end)
     end
 
+    test "keyword list as the first element of a tuple" do
+      codes = [
+        "{a: 1}",
+        "{a: 1, b: 2}",
+        ~S|{"a": 1}|,
+        """
+        {
+          attributes: %{
+            "polyline" => Faker.Lorem.characters()
+          },
+          type: "shape"
+        }
+        """
+      ]
+
+      for code <- codes do
+        assert {:error, _} = s2q(code)
+        assert {:error, _ast, errors} = Spitfire.parse(code)
+
+        assert Enum.any?(errors, fn {_, msg} ->
+                 String.contains?(msg, "unexpected keyword list inside tuple")
+               end)
+      end
+
+      for code <- ["{1, a: 1}", "{1, a: 1, b: 2}", "{[a: 1]}", "{[a: 1], b: 2}"] do
+        assert Spitfire.parse(code) == s2q(code)
+      end
+    end
+
     test "__cursor__ after keyword list does not crash" do
       code = ~S|foo(a: 1, __cursor__())|
       assert {:ok, {:foo, _, [[{:a, 1}, {:__cursor__, _, []}]]}} = Spitfire.parse(code)
