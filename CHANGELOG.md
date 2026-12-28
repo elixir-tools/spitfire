@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.4](https://github.com/elixir-tools/spitfire/compare/v0.4.3...v0.4.4) (2026-12-28)
+
+
+### Bug Fixes
+
+* variables in scope in Spitfire.Env ([#156](https://github.com/elixir-tools/spitfire/issues/156)) ([d24be13](https://github.com/elixir-tools/spitfire/commit/d24be13ddd422278ebdf99ab6bf40e3f4f164f57))
+
 ## [0.4.3](https://github.com/elixir-tools/spitfire/compare/v0.4.2...v0.4.3) (2026-10-15)
 
 
