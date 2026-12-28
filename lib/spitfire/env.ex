@@ -114,6 +114,7 @@ defmodule Spitfire.Env do
     {reversed_cursor_envs, state} = Map.pop!(state, :cursor_envs)
     {_macro_env, state} = Map.pop!(state, :macro_env)
     {_behaviours, state} = Map.pop!(state, :behaviours)
+    state = update_in(state.attrs, &Keyword.values/1)
     {ast, state, final_env, reversed_cursor_envs}
   end
 
@@ -127,7 +128,8 @@ defmodule Spitfire.Env do
         macros:
           Enum.filter(Map.get(final_state, :macros, []), fn {module, _} -> module == cursor_env.module end) ++
             cursor_env.macros,
-        attrs: Enum.uniq(Map.get(cursor_state, :attrs, [])),
+        attrs:
+          for({module, attr} <- Map.get(cursor_state, :attrs, []), module == cursor_env.module, uniq: true, do: attr),
         behaviours:
           for(
             {module, behaviour} <- Map.get(cursor_state, :behaviours, []),
@@ -135,7 +137,7 @@ defmodule Spitfire.Env do
             uniq: true,
             do: behaviour
           ),
-        variables: for({name, nil} <- cursor_env.versioned_vars, do: name)
+        variables: for({{name, nil}, _version} <- Enum.sort_by(cursor_env.versioned_vars, &elem(&1, 1)), do: name)
       }
     )
   end
@@ -219,12 +221,34 @@ defmodule Spitfire.Env do
   #
   # Second, we must never expand the alias in `:as`. This is handled
   # below.
-  #
-  # Finally, multi-alias/import/require, such as alias Foo.Bar.{Baz, Bat}
-  # is not implemented, check elixir_expand.erl on how to implement it.
 
   defp expand({form, meta, [arg]}, state, env) when form in [:require, :alias, :import] do
     expand({form, meta, [arg, []]}, state, env)
+  end
+
+  defp expand({form, meta, [{{:., _, [base, :{}]}, _, refs} = arg, opts]}, state, env)
+       when form in [:require, :alias, :import] do
+    {base, state, env} = expand(base, state, env)
+
+    if is_atom(base) do
+      directives =
+        for ref <- refs do
+          case ref do
+            {:__aliases__, _, [head | _] = segments} when is_atom(head) ->
+              {form, meta, [Module.concat([base | segments]), opts]}
+
+            ref when is_atom(ref) ->
+              {form, meta, [Module.concat(base, ref), opts]}
+
+            ref ->
+              ref
+          end
+        end
+
+      expand({:__block__, [], directives}, state, env)
+    else
+      {{form, meta, [arg, opts]}, state, env}
+    end
   end
 
   defp expand({:alias, meta, [arg, opts]} = node, state, env) do
@@ -293,14 +317,14 @@ defmodule Spitfire.Env do
   # quoted expressions make no sense if you are writing a language that
   # compiles to C.
 
-  defp expand({:quote, _, [opts]}, state, env) do
+  defp expand({:quote, _, [opts]}, state, env) when is_list(opts) do
     {block, opts} = Keyword.pop(opts, :do)
-    {_opts, state, env} = expand_list(opts, state, env)
+    {_opts, state, env} = expand(opts, state, env)
     expand_quote(block, state, env)
   end
 
-  defp expand({:quote, _, [opts, block_opts]}, state, env) do
-    {_opts, state, env} = expand_list(opts, state, env)
+  defp expand({:quote, _, [opts, block_opts]}, state, env) when is_list(block_opts) do
+    {_opts, state, env} = expand(opts, state, env)
     expand_quote(Keyword.get(block_opts, :do), state, env)
   end
 
@@ -335,26 +359,35 @@ defmodule Spitfire.Env do
              check_deprecations: false
            ) do
         {:macro, module, callback} ->
-          expand_macro(meta, module, fun, args, callback, state, env)
+          meta |> expand_macro(module, fun, args, callback, state, env) |> keep_cursor(args, state, env)
 
         :error ->
           expand_remote(meta, module, fun, args, state, env)
       end
     else
+      {args, state, env} = expand_list(args, state, env)
       {{{:., dot_meta, [module, fun]}, meta, args}, state, env}
     end
   end
 
   # self calling anonymous function
 
-  defp expand({{:., _dmeta, [func]}, _callmeta, args}, state, env) when is_list(args) do
-    {res, state, _env} = expand(func, state, env)
-    {res, state, env}
+  defp expand({{:., dot_meta, [func]}, meta, args}, state, env) when is_list(args) do
+    {func, state, _env} = expand(func, state, env)
+    {args, state, env} = expand_list(args, state, env)
+    {{{:., dot_meta, [func]}, meta, args}, state, env}
   end
 
   defp expand({:in, meta, [left, right]}, state, %{context: :match} = env) do
     {left, state, env} = expand_pattern(left, state, env)
     {{:in, meta, [left, right]}, state, env}
+  end
+
+  # binary in <<foo::binary>> is not a variable
+  defp expand({:"::", meta, [left, right]}, state, %{context: :match} = env) do
+    {right, state, _env} = expand(right, state, %{env | context: nil})
+    {left, state, env} = expand(left, state, env)
+    {{:"::", meta, [left, right]}, state, env}
   end
 
   ## Imported or local call
@@ -370,7 +403,7 @@ defmodule Spitfire.Env do
            check_deprecations: false
          ) do
       {:macro, module, callback} ->
-        expand_macro(meta, module, fun, args, callback, state, env)
+        meta |> expand_macro(module, fun, args, callback, state, env) |> keep_cursor(args, state, env)
 
       {:function, module, fun} ->
         expand_remote(meta, module, fun, args, state, env)
@@ -409,7 +442,7 @@ defmodule Spitfire.Env do
 
   defp expand({var, meta, ctx} = ast, state, %{context: :match} = env) when is_atom(var) and is_atom(ctx) do
     ctx = Keyword.get(meta, :context, ctx)
-    vv = Map.update(env.versioned_vars, var, ctx, fn _ -> ctx end)
+    vv = Map.put_new(env.versioned_vars, {var, ctx}, map_size(env.versioned_vars))
 
     {ast, state, %{env | versioned_vars: vv}}
   end
@@ -448,7 +481,31 @@ defmodule Spitfire.Env do
     end
   end
 
-  defp expand_macro(_meta, Kernel, type, args, _callback, state, env) when type in [:def, :defmacro, :defp, :defmacrop] do
+  defp expand_macro(meta, Kernel, :defimpl, [protocol, [for: for, do: block]], callback, state, env) do
+    expand_macro(meta, Kernel, :defimpl, [protocol, [for: for], [do: block]], callback, state, env)
+  end
+
+  defp expand_macro(meta, Kernel, :defimpl, [protocol, [do: block]], callback, state, env) do
+    expand_macro(meta, Kernel, :defimpl, [protocol, [for: env.module], [do: block]], callback, state, env)
+  end
+
+  defp expand_macro(meta, Kernel, :defimpl, [protocol, [for: for], [do: block]] = args, callback, state, env) do
+    {protocol, state, env} = expand(protocol, state, env)
+    {for, state, env} = expand(for, state, env)
+
+    # for: [Foo, Bar] defines a module for each, so the cursor is in all of them
+    for = for |> List.wrap() |> List.first()
+
+    if is_atom(protocol) and is_atom(for) do
+      block = {:__block__, [], [{:@, meta, [{:behaviour, meta, [protocol]}]}, block]}
+      expand_macro(meta, Kernel, :defmodule, [Module.concat(protocol, for), [do: block]], callback, state, env)
+    else
+      expand_macro_callback(meta, Kernel, :defimpl, args, callback, state, env)
+    end
+  end
+
+  defp expand_macro(_meta, Kernel, type, args, _callback, state, env)
+       when type in [:def, :defp, :defmacro, :defmacrop, :defguard, :defguardp] do
     # extract the name, params, guards, and blocks
     {name, params, guards, blocks} =
       case args do
@@ -461,15 +518,18 @@ defmodule Spitfire.Env do
 
     blocks = List.first(blocks, [])
 
+    # params is nil or a module in def foo, do: :ok
+    params = if is_list(params), do: params, else: []
+
     # the variables of the module are only visible in a function through unquote
     fenv = if unquote?(args), do: env, else: %{env | versioned_vars: %{}}
-    arity = length(List.wrap(params))
+    arity = length(params)
     fenv = %{fenv | function: {if(is_atom(name), do: name, else: :__unknown__), arity}}
 
     # collect the environment from the parameters
     # parameters are always patterns
     {_, state, penv} =
-      for p <- List.wrap(params), reduce: {nil, state, fenv} do
+      for p <- params, reduce: {nil, state, fenv} do
         {_, state, penv} ->
           expand_pattern(p, state, penv)
       end
@@ -493,12 +553,12 @@ defmodule Spitfire.Env do
     state_key =
       case type do
         type when type in [:def, :defp] -> :functions
-        type when type in [:defmacro, :defmacrop] -> :macros
+        type when type in [:defmacro, :defmacrop, :defguard, :defguardp] -> :macros
       end
 
     funcs =
       if is_atom(name) do
-        defaults = Enum.count(List.wrap(params), &match?({:\\, _, _}, &1))
+        defaults = Enum.count(params, &match?({:\\, _, _}, &1))
         defined = for arity <- arity..(arity - defaults)//-1, do: {name, arity}
         Map.update(state[state_key], env.module, defined, &Enum.uniq(defined ++ &1))
       else
@@ -509,9 +569,13 @@ defmodule Spitfire.Env do
   end
 
   defp expand_macro(meta, Kernel, :@, [{name, _, p}] = args, callback, state, env) when is_list(p) do
-    state = update_in(state.attrs, &[to_string(name) | &1])
+    state = update_in(state.attrs, &[{env.module, to_string(name)} | &1])
     state = if name == :behaviour, do: add_behaviour(p, state, env), else: state
     expand_macro_callback(meta, Kernel, :@, args, callback, state, env)
+  end
+
+  defp expand_macro(meta, Kernel, :@, args, _callback, state, env) do
+    {{:@, meta, args}, state, env}
   end
 
   defp expand_macro(meta, module, fun, args, callback, state, env) do
@@ -603,6 +667,16 @@ defmodule Spitfire.Env do
   end
 
   ## Helpers
+
+  # macros can drop the argument with the cursor, so we expand it on its own
+  defp keep_cursor({_, %{cursor_envs: cursor_envs}, _} = expanded, args, %{cursor_envs: cursor_envs} = state, env) do
+    case Macro.path(args, &match?({:__cursor__, _, _}, &1)) do
+      [cursor | _] -> expand(cursor, state, env)
+      nil -> expanded
+    end
+  end
+
+  defp keep_cursor(expanded, _args, _state, _env), do: expanded
 
   defp expand_remote(meta, module, fun, args, state, env) do
     # A compiler may want to emit a :remote_function trace in here.
