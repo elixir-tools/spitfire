@@ -45,6 +45,7 @@ defmodule Spitfire.Env do
           functions: [{module(), [func()]}],
           macros: [{module(), [macro()]}],
           attrs: [String.t()],
+          behaviours: [module()],
           variables: [atom()]
         }
 
@@ -106,12 +107,13 @@ defmodule Spitfire.Env do
     {ast, state, final_env} =
       expand(
         ast,
-        %{functions: %{}, macros: %{}, attrs: [], cursor_envs: [], macro_env: macro_env},
+        %{functions: %{}, macros: %{}, attrs: [], behaviours: [], cursor_envs: [], macro_env: macro_env},
         %{env | file: file}
       )
 
     {reversed_cursor_envs, state} = Map.pop!(state, :cursor_envs)
     {_macro_env, state} = Map.pop!(state, :macro_env)
+    {_behaviours, state} = Map.pop!(state, :behaviours)
     {ast, state, final_env, reversed_cursor_envs}
   end
 
@@ -126,6 +128,13 @@ defmodule Spitfire.Env do
           Enum.filter(Map.get(final_state, :macros, []), fn {module, _} -> module == cursor_env.module end) ++
             cursor_env.macros,
         attrs: Enum.uniq(Map.get(cursor_state, :attrs, [])),
+        behaviours:
+          for(
+            {module, behaviour} <- Map.get(cursor_state, :behaviours, []),
+            module == cursor_env.module,
+            uniq: true,
+            do: behaviour
+          ),
         variables: for({name, nil} <- cursor_env.versioned_vars, do: name)
       }
     )
@@ -501,12 +510,25 @@ defmodule Spitfire.Env do
 
   defp expand_macro(meta, Kernel, :@, [{name, _, p}] = args, callback, state, env) when is_list(p) do
     state = update_in(state.attrs, &[to_string(name) | &1])
+    state = if name == :behaviour, do: add_behaviour(p, state, env), else: state
     expand_macro_callback(meta, Kernel, :@, args, callback, state, env)
   end
 
   defp expand_macro(meta, module, fun, args, callback, state, env) do
     expand_macro_callback(meta, module, fun, args, callback, state, env)
   end
+
+  defp add_behaviour([behaviour], state, env) do
+    case expand(behaviour, state, env) do
+      {behaviour, state, _env} when is_atom(behaviour) ->
+        update_in(state.behaviours, &[{env.module, behaviour} | &1])
+
+      _ ->
+        state
+    end
+  end
+
+  defp add_behaviour(_args, state, _env), do: state
 
   defp expand_macro_callback(meta, module, fun, args, callback, state, env) do
     callback.(meta, args)

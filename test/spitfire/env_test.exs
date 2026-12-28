@@ -248,6 +248,42 @@ defmodule Spitfire.EnvTest do
     assert Enum.sort(functions[Foo]) == [run: 1, run: 2, run: 3]
   end
 
+  test "has the behaviours of the module before the cursor" do
+    assert %{behaviours: [:gen_statem, GenServer]} =
+             cursor_env("""
+             defmodule Foo do
+               use GenServer
+               @behaviour :gen_statem
+
+             """)
+
+    assert %{behaviours: [Foo.Handler]} =
+             cursor_env("""
+             defmodule Foo do
+               alias Foo.Handler
+               @behaviour Handler
+
+               defmodule Bar do
+                 @behaviour :gen_statem
+               end
+
+             """)
+
+    assert %{behaviours: []} =
+             cursor_env("""
+             defmodule Foo do
+               use GenServer
+
+               defmodule Bar do
+             """)
+  end
+
+  test "expand/2 has an environment for code without a cursor" do
+    code = Code.string_to_quoted!("defmodule Foo do\nend")
+
+    assert {_ast, _state, _env, %{module: nil, behaviours: []}} = Env.expand(code, "foo.ex")
+  end
+
   test "expand/2 preserves the environment at an untagged cursor" do
     code =
       quote do
