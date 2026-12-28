@@ -272,8 +272,9 @@ defmodule Spitfire.Env do
   # invoke it from all relevant places (such as case, cond, try, etc).
 
   defp expand({match, meta, [left, right]}, state, env) when match in [:=, :<-] do
-    {left, state, env} = expand_pattern(left, state, env)
+    # the right side can't see the variables that the left side binds
     {right, state, env} = expand(right, state, env)
+    {left, state, env} = expand_pattern(left, state, env)
     {{match, meta, [left, right]}, state, env}
   end
 
@@ -393,6 +394,10 @@ defmodule Spitfire.Env do
   # For the language server, we only want to capture definitions,
   # we don't care when they are used.
 
+  defp expand({:_, _meta, ctx} = ast, state, env) when is_atom(ctx) do
+    {ast, state, env}
+  end
+
   defp expand({var, meta, ctx} = ast, state, %{context: :match} = env) when is_atom(var) and is_atom(ctx) do
     ctx = Keyword.get(meta, :context, ctx)
     vv = Map.update(env.versioned_vars, var, ctx, fn _ -> ctx end)
@@ -421,7 +426,7 @@ defmodule Spitfire.Env do
       env = %{env | context_modules: [full | env.context_modules]}
 
       # The env inside the block is discarded.
-      {result, state, _env} = expand(block, state, %{env | module: full})
+      {result, state, _env} = expand(block, state, %{env | module: full, function: nil})
       {result, state, env}
     else
       # If we don't know the module name, do we still want to expand it here?
@@ -429,7 +434,7 @@ defmodule Spitfire.Env do
       # But note that __MODULE__ will return nil.
       #
       # The env inside the block is discarded.
-      {result, state, _env} = expand(block, state, env)
+      {result, state, _env} = expand(block, state, %{env | function: nil})
       {result, state, env}
     end
   end
@@ -447,10 +452,15 @@ defmodule Spitfire.Env do
 
     blocks = List.first(blocks, [])
 
+    # the variables of the module are only visible in a function through unquote
+    fenv = if unquote?(args), do: env, else: %{env | versioned_vars: %{}}
+    arity = length(List.wrap(params))
+    fenv = %{fenv | function: {if(is_atom(name), do: name, else: :__unknown__), arity}}
+
     # collect the environment from the parameters
     # parameters are always patterns
     {_, state, penv} =
-      for p <- List.wrap(params), reduce: {nil, state, env} do
+      for p <- List.wrap(params), reduce: {nil, state, fenv} do
         {_, state, penv} ->
           expand_pattern(p, state, penv)
       end
@@ -470,8 +480,6 @@ defmodule Spitfire.Env do
           {[{type, res} | acc], state}
       end
 
-    arity = length(List.wrap(params))
-
     # determine which key to save this function in state
     state_key =
       case type do
@@ -481,7 +489,9 @@ defmodule Spitfire.Env do
 
     funcs =
       if is_atom(name) do
-        Map.update(state[state_key], env.module, [{name, arity}], &Keyword.put_new(&1, name, arity))
+        defaults = Enum.count(List.wrap(params), &match?({:\\, _, _}, &1))
+        defined = for arity <- arity..(arity - defaults)//-1, do: {name, arity}
+        Map.update(state[state_key], env.module, defined, &Enum.uniq(defined ++ &1))
       else
         state[state_key]
       end
@@ -505,11 +515,44 @@ defmodule Spitfire.Env do
       throw(other)
 
     :error, _error ->
-      {{{:., meta, [module, fun]}, meta, args}, state, env}
+      expand_remote(meta, module, fun, args, state, env)
   else
     ast ->
-      expand(ast, state, env)
+      ast |> inline_bound_quotes() |> expand(state, env)
   end
+
+  # Macros such as `ExUnit.Callbacks.setup/2` escape their block, bind it with
+  # `bind_quoted` and define a function with it:
+  #
+  #     block = {:__block__, [], [...]}
+  #     defp unquote(name)(unquote(context)), unquote(block)
+  #
+  # We put the code of the block back where it is unquoted.
+  defp inline_bound_quotes({:__block__, meta, [_, _ | _] = exprs}) do
+    {bindings, body} =
+      Enum.split_while(exprs, &match?({:=, _, [{name, _, ctx}, _]} when is_atom(name) and is_atom(ctx), &1))
+
+    values = Map.new(bindings, fn {:=, _, [{name, _, ctx}, value]} -> {{name, ctx}, unescape(value)} end)
+
+    body =
+      Macro.prewalk(body, fn
+        {:unquote, _, [{name, _, ctx}]} = node when is_atom(name) and is_atom(ctx) ->
+          Map.get(values, {name, ctx}, node)
+
+        node ->
+          node
+      end)
+
+    {:__block__, meta, bindings ++ body}
+  end
+
+  defp inline_bound_quotes(ast), do: ast
+
+  # the reverse of Macro.escape/2
+  defp unescape({:{}, _, elements}) when is_list(elements), do: elements |> unescape() |> List.to_tuple()
+  defp unescape({left, right}), do: {unescape(left), unescape(right)}
+  defp unescape([head | tail]), do: [unescape(head) | unescape(tail)]
+  defp unescape(ast), do: ast
 
   ## defmodule helpers
   # defmodule automatically defines aliases, we need to mirror this feature here.
@@ -552,10 +595,11 @@ defmodule Spitfire.Env do
         _ -> true
       end)
 
+    # generators and matches bind their left side, filters bind nothing
     {_, state, penv} =
       for p <- params, reduce: {nil, state, env} do
         {_, state, penv} ->
-          expand_pattern(p, state, penv)
+          expand(p, state, penv)
       end
 
     {blocks, state} =
@@ -575,10 +619,32 @@ defmodule Spitfire.Env do
     {blocks, state, env}
   end
 
+  # the variables of each block of a try stay in that block
+  defp expand_local(meta, :try, [blocks], state, env) when is_list(blocks) do
+    {blocks, state} =
+      for {type, block} <- blocks, reduce: {[], state} do
+        {acc, state} ->
+          {res, state, _env} = expand(block, state, env)
+          {[{type, res} | acc], state}
+      end
+
+    {{:try, meta, [Enum.reverse(blocks)]}, state, env}
+  end
+
   defp expand_local(meta, fun, args, state, env) do
     # A compiler may want to emit a :local_function trace in here.
     {args, state, env} = expand_list(args, state, env)
     {{fun, meta, args}, state, env}
+  end
+
+  defp unquote?(ast) do
+    {_ast, unquote?} =
+      Macro.prewalk(ast, false, fn
+        {form, _, _} = node, _unquote? when form in [:unquote, :unquote_splicing] -> {node, true}
+        node, unquote? -> {node, unquote?}
+      end)
+
+    unquote?
   end
 
   defp expand_pattern(pattern, state, %{context: context} = env) do
@@ -607,7 +673,29 @@ defmodule Spitfire.Env do
     expand_list(t, state, env, [h | acc])
   end
 
+  # The variables of quoted code are not those of the function around it, and
+  # what it defines belongs to the module that runs it.
   defp expand_quote(ast, state, env) do
+    if quoted_cursor?(ast) do
+      {_ast, %{cursor_envs: cursor_envs}, _env} = expand(ast, state, %{env | versioned_vars: %{}})
+      {ast, %{state | cursor_envs: cursor_envs}, env}
+    else
+      expand_unquotes(ast, state, env)
+    end
+  end
+
+  defp quoted_cursor?(ast) do
+    {_ast, cursor?} =
+      Macro.prewalk(ast, false, fn
+        {:__cursor__, _, _} = node, _cursor? -> {node, true}
+        {unquote, _, [_]}, cursor? when unquote in [:unquote, :unquote_splicing] -> {:ok, cursor?}
+        node, cursor? -> {node, cursor?}
+      end)
+
+    cursor?
+  end
+
+  defp expand_unquotes(ast, state, env) do
     {_, {state, env}} =
       Macro.prewalk(ast, {state, env}, fn
         # We need to traverse inside unquotes
