@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/elixir-tools/spitfire/compare/v0.4.4...v0.5.0) (2026-12-29)
+
+
+### Features
+
+* better cursor environment ([#159](https://github.com/elixir-tools/spitfire/issues/159)) ([5bb24bc](https://github.com/elixir-tools/spitfire/commit/5bb24bc40edde37e93e70b1effd498b3a51ce5b7))
+
 ## [0.4.4](https://github.com/elixir-tools/spitfire/compare/v0.4.3...v0.4.4) (2026-12-28)
 
 
