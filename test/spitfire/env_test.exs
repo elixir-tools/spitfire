@@ -39,6 +39,29 @@ defmodule Spitfire.EnvTest.Using do
   end
 end
 
+defmodule Spitfire.EnvTest.Dropping do
+  @moduledoc false
+  defmacro dropping(_argument), do: :ok
+end
+
+defmodule Spitfire.EnvTest.Defining do
+  @moduledoc false
+  defmacro __using__(_opts) do
+    quote do
+      def defined, do: :ok
+    end
+  end
+end
+
+defmodule Spitfire.EnvTest.Binding do
+  @moduledoc false
+  defmacro binding_foo do
+    quote do
+      foo = 1
+    end
+  end
+end
+
 defmodule Spitfire.EnvTest do
   use ExUnit.Case, async: true
 
@@ -246,6 +269,214 @@ defmodule Spitfire.EnvTest do
              """)
 
     assert Enum.sort(functions[Foo]) == [run: 1, run: 2, run: 3]
+  end
+
+  test "has the aliases and imports of a directive with many modules" do
+    assert %{aliases: aliases} =
+             cursor_env("""
+             defmodule Foo do
+               alias Foo.{Bar, Baz.Qux}
+
+             """)
+
+    assert Enum.sort(aliases) == [{Bar, Foo.Bar}, {Qux, Foo.Baz.Qux}]
+
+    assert %{functions: functions} =
+             cursor_env("""
+             defmodule Foo do
+               import Spitfire.{EnvTest.Imported}
+
+             """)
+
+    assert Keyword.has_key?(functions, Spitfire.EnvTest.Imported)
+  end
+
+  test "has the environment of a cursor in a directive with many modules" do
+    code = Code.string_to_quoted!("alias Foo.{Bar, __cursor__()}")
+
+    {_ast, _state, _env, cursor_env} = Env.expand(code, "foo.ex")
+
+    assert cursor_env.aliases == [{Bar, Foo.Bar}]
+  end
+
+  test "has the behaviours of the module before the cursor" do
+    assert %{behaviours: [:gen_statem, GenServer]} =
+             cursor_env("""
+             defmodule Foo do
+               use GenServer
+               @behaviour :gen_statem
+
+             """)
+
+    assert %{behaviours: [Foo.Handler]} =
+             cursor_env("""
+             defmodule Foo do
+               alias Foo.Handler
+               @behaviour Handler
+
+               defmodule Bar do
+                 @behaviour :gen_statem
+               end
+
+             """)
+
+    assert %{behaviours: []} =
+             cursor_env("""
+             defmodule Foo do
+               use GenServer
+
+               defmodule Bar do
+             """)
+  end
+
+  test "expand/2 has an environment for code without a cursor" do
+    code = Code.string_to_quoted!("defmodule Foo do\nend")
+
+    assert {_ast, _state, _env, %{module: nil, behaviours: []}} = Env.expand(code, "foo.ex")
+  end
+
+  test "has the environment of a cursor in the arguments of a call on a value" do
+    for call <- ["foo.bar", "foo.bar.baz", "foo.bar(", "foo.bar(1, ", "foo.(", "foo.(1, "] do
+      assert %{module: Foo, function: {:run, 1}, variables: [:foo]} =
+               cursor_env("""
+               defmodule Foo do
+                 def run(foo) do
+                   #{call}\
+               """)
+    end
+  end
+
+  test "a cursor that a macro drops has the environment of the call" do
+    assert %{module: Foo, function: {:run, 1}, variables: [:foo]} =
+             cursor_env("""
+             defmodule Foo do
+               require Spitfire.EnvTest.Dropping
+
+               def run(foo) do
+                 Spitfire.EnvTest.Dropping.dropping(\
+             """)
+
+    assert %{module: Foo, function: nil, functions: functions} =
+             cursor_env("""
+             defmodule Foo do
+               def foo, do: :ok
+               def ba\
+             """)
+
+    assert functions[Foo] == [foo: 0]
+  end
+
+  test "defimpl defines a module that implements the protocol" do
+    assert %{module: Inspect.Foo, function: {:inspect, 2}, behaviours: [Inspect]} =
+             cursor_env("""
+             defimpl Inspect, for: Foo do
+               def inspect(foo, opts) do
+             """)
+
+    assert %{module: Inspect.Foo.Bar} =
+             cursor_env("""
+             defmodule Foo do
+               defmodule Bar do
+                 defimpl Inspect do
+             """)
+
+    assert %{module: Inspect.Foo} = cursor_env("defimpl Inspect, for: [Foo, Bar] do\n")
+
+    assert %{module: Foo, functions: functions, behaviours: []} =
+             cursor_env("""
+             defmodule Foo do
+               defimpl Inspect do
+                 def inspect(foo, opts), do: :ok
+               end
+
+               def run do
+             """)
+
+    assert functions[Foo] == [run: 0]
+  end
+
+  test "the options of a bitstring segment are not variables" do
+    assert variables("""
+           def foo(<<size::8, rest::binary-size(size)>>, "foo" <> bar) do
+           """) == [:bar, :rest, :size]
+
+    assert variables("def foo(<<size::8, rest::binary-size(") == [:size]
+  end
+
+  test "a function without parentheses from a macro has arity 0" do
+    assert %{functions: functions} =
+             cursor_env("""
+             defmodule Foo do
+               use Spitfire.EnvTest.Defining
+
+             """)
+
+    assert functions[Foo] == [defined: 0]
+  end
+
+  test "attributes in a pattern are not variables" do
+    assert variables("def run(@foo, bar) do\n ") == [:bar]
+    assert variables("@foo = bar\n ") == []
+  end
+
+  test "has the guards before the cursor and the variables in a guard" do
+    assert %{macros: macros} =
+             cursor_env("""
+             defmodule Foo do
+               defguard is_foo(foo) when foo == 1
+               defguardp is_bar(foo, bar) when foo == bar
+
+             """)
+
+    assert Enum.sort(macros[Foo]) == [is_bar: 2, is_foo: 1]
+
+    assert variables("defguard is_foo(foo) when ") == [:foo]
+  end
+
+  test "has the environment after a quote with options that are not a literal" do
+    assert %{function: {:run, 1}, variables: [:foo]} =
+             cursor_env("""
+             defmodule Foo do
+               def run(foo) do
+                 quote @opts do
+                   foo
+                 end
+
+             """)
+
+    assert variables("def run(foo) do\n quote ") == [:foo]
+  end
+
+  test "has the attributes of the module before the cursor" do
+    assert %{attrs: ["bar"]} =
+             cursor_env("""
+             defmodule Foo do
+               @foo 1
+
+               defmodule Bar do
+                 @bar 1
+
+             """)
+
+    assert %{attrs: ["foo"]} =
+             cursor_env("""
+             defmodule Foo do
+               @foo 1
+
+               defmodule Bar do
+                 @bar 1
+               end
+
+             """)
+  end
+
+  test "a macro does not hide a variable with the name of its own" do
+    assert variables("""
+           def run(foo) do
+             require Spitfire.EnvTest.Binding
+             Spitfire.EnvTest.Binding.binding_foo()
+
+           """) == [:foo]
   end
 
   test "expand/2 preserves the environment at an untagged cursor" do
